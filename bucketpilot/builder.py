@@ -497,11 +497,17 @@ class Builder:
             raise BackupError("This source search expired. Run it again.")
         if not token:
             token = str(uuid4())
-            saved = {"token": token, "query": query, "uid": self.uid, "pending": [["", 0]],
-                     "matches": [], "pages_checked": 0, "skipped": 0, "source_binding": self.sources.binding}
+            exact_files = self.sources.filestore_hash_matches(query)
+            saved = {"token": token, "query": query, "uid": self.uid, "pending": [] if exact_files else [["", 0]],
+                     "matches": exact_files, "pages_checked": 0, "skipped": 0, "source_binding": self.sources.binding}
+        else:
+            # Update a copy so Odoo detects changes when saving the resumed search in the session.
+            saved = {**saved, "matches": list(saved["matches"])}
         pending = deque(saved["pending"])
         started = time.monotonic()
-        while pending and time.monotonic() - started < 2 and saved["pages_checked"] < 200 and len(saved["matches"]) < 500:
+        pages_before = saved["pages_checked"]
+        while (pending and time.monotonic() - started < 2
+               and saved["pages_checked"] - pages_before < 200 and len(saved["matches"]) < 500):
             path, offset = pending.popleft()
             saved["pages_checked"] += 1
             try:
@@ -509,18 +515,26 @@ class Builder:
             except BackupError:
                 saved["skipped"] += 1
                 continue
+            next_offset = offset
             for item in entries[offset:offset + 100]:
+                next_offset += 1
+                if item["directory"]:
+                    if len(pending) < 2000:
+                        pending.append([item["path"], 0])
+                    else:
+                        saved["frontier_limited"] = True
                 if query in item["path"].casefold():
                     saved["matches"].append(item)
-                if item["directory"] and len(pending) < 2000:
-                    pending.append([item["path"], 0])
-            if len(entries) > offset + 100:
-                pending.appendleft([path, offset + 100])
-        limited = bool(pending and (saved["pages_checked"] >= 200 or len(saved["matches"]) >= 500))
+                    if len(saved["matches"]) == 500:
+                        break
+            if len(entries) > next_offset:
+                pending.appendleft([path, next_offset])
+        result_limit = bool(pending and len(saved["matches"]) >= 500)
+        limited = result_limit or saved.get("frontier_limited", False)
         saved["pending"] = list(pending)
         session["bucketpilot_file_search"] = saved
         ordered = sorted(saved["matches"], key=lambda item: (not item["directory"], item["path"].casefold()))
-        return {"entries": ordered[:500], "done": not pending or limited, "limited": limited, "token": token,
+        return {"entries": ordered, "done": not pending or result_limit, "limited": limited, "token": token,
                 "pages_checked": saved["pages_checked"], "skipped": saved["skipped"]}
 
     def plan_row(self, plan):
