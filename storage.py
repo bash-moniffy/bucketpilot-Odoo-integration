@@ -418,6 +418,27 @@ class Sources:
         return sorted(entries,
                       key=lambda row: (not row["directory"], natural(row["name"])))
 
+    def filestore_hash_matches(self, digest):
+        if self.custom or not re.fullmatch(r"[0-9a-f]{40}", digest):
+            return []
+        try:
+            databases = [self.database_scope] if self.database_scope else [
+                row["path"] for row in self.listing("") if row["directory"]
+            ]
+        except BackupError:
+            return []
+        if len(databases) > 200:
+            return []
+        matches = []
+        for database in databases:
+            path = f"{database}/{digest[:2]}/{digest}"
+            try:
+                with self.opened(path, False) as (_, entry):
+                    matches.append({"path": path, "name": digest, "directory": False, "size": entry.st_size})
+            except BackupError:
+                continue
+        return matches
+
     @contextmanager
     def _restore_parent(self, path, created=None):
         if self.custom:

@@ -1,5 +1,10 @@
 # Changelog
 
+## 18.0.2.1.2
+
+- Keep schedule editing available after a past one-time date is rejected, and validate only the active timing fields.
+- Find exact filestore filenames directly and continue nested searches across directory batches.
+
 ## 18.0.2.1.1
 
 - Review individual-file and all-file restores in a dialog and record the reason before queuing.

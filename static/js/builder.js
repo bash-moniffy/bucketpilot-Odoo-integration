@@ -204,6 +204,7 @@
           root.toggleAttribute('data-draft-pending', busy || nameDirty || timingDirty || pathDirty || bucketDirty);
           find('[data-name-state]').textContent = nameSaveError || (blocked && nameDirty) ? bucketpilotUI.t('Name not saved — retry or correct the input') : nameDirty ? bucketpilotUI.t('Checking name…') : (draft.validity.name ? bucketpilotUI.t('Ready') : bucketpilotUI.t('Required · enter a backup name'));
           const timingValid = draft.validity.schedule && timingControlsValid() && (data.schedule.frequency !== 'once' || !!data.schedule.date);
+          find('[data-schedule-summary]').textContent = timingDirty ? find('#bp-frequency').selectedOptions[0]?.textContent || scheduleText({}) : scheduleText(data.schedule);
           find('[data-name-summary]').textContent = draft.validity.name && !nameDirty ? data.name : bucketpilotUI.t('Enter a backup name');
           const folderLocked = !data.bucket || bucketDirty;
           const folderStep = find('[data-step-path]'); folderStep.classList.toggle('bp-step-locked', folderLocked);
@@ -308,7 +309,6 @@
           }
           renderDestinationMode();
           find('[data-destination-preview]').textContent = data.bucket && data.prefix_saved ? `${data.bucket.name} / ${data.prefix ? data.prefix + ' / ' : ''}YYYY-MM-DD (UTC)` : bucketpilotUI.t('Choose a destination to preview it.');
-          find('[data-schedule-summary]').textContent = scheduleText(data.schedule);
           find('[data-final-summary]').textContent = data.plan_id ? bucketpilotUI.t('Review and Save changes to apply your edits to future runs.') : bucketpilotUI.t('Review the destination and selection before creating a plan.');
           renderSelection();
         };
@@ -340,7 +340,7 @@
             queue.filter((item) => item.operation === 'selection').forEach((item) => item.input.changes.forEach((rule) => { optimistic = applyRule(optimistic, rule); }));
             selectionBatch.forEach((rule) => { optimistic = applyRule(optimistic, rule); });
             errorBox.hidden = true;
-            if (task.operation === 'timing') { find('[data-schedule-error]').hidden = true; }
+            if (task.operation === 'timing' && !timingDirty) { find('[data-schedule-error]').hidden = true; }
             feedback.textContent = queue.length || selectionBatch.length ? bucketpilotUI.t('Checking configuration…') : bucketpilotUI.t('Draft ready');
             renderDraft();
             if (task.operation === 'commit') { commitSuccess(response); }
@@ -349,13 +349,14 @@
           catch (error) {
             if (task.contextVersion !== contextVersion) { return; }
             if (task.operation === 'name') { nameSaveError = true; }
-            if (error.status === 400) {
+            const timingRejected = task.operation === 'timing' && error.status === 422;
+            if (error.status === 400 || timingRejected) {
               queue.shift();
               optimistic = structuredClone(draft.data.rules);
               queue.filter((item) => item.operation === 'selection').forEach((item) => item.input.changes.forEach((rule) => { optimistic = applyRule(optimistic, rule); }));
               selectionBatch.forEach((rule) => { optimistic = applyRule(optimistic, rule); });
               feedback.textContent = bucketpilotUI.t('Not saved — correct the input and try again');
-              showError(error, null, task.operation);
+              if (!timingRejected || task.timingVersion === timingVersion) { showError(error, null, task.operation); }
             }
             else {
               blocked = true;
@@ -526,14 +527,16 @@
         const doSearch = async (continueSearch = false) => {
           const query = find('#bp-file-search').value.trim();
           if (query.length < 2) { if (!query) { loadFiles(); } return; }
-          fileRequest?.abort(); fileRequest = new AbortController();
+          fileRequest?.abort();
+          const request = new AbortController();
+          fileRequest = request;
           if (!continueSearch) { searchToken = ''; }
           retryFiles = () => doSearch(continueSearch);
           find('[data-tree-retry]').hidden = true;
           find('[data-tree-feedback]').textContent = bucketpilotUI.t('Searching permitted nested folders…');
           try {
-            const result = await read('search', {q: query, token: searchToken}, fileRequest.signal);
-            if (find('#bp-file-search').value.trim() !== query) { return; }
+            const result = await read('search', {q: query, token: searchToken}, request.signal);
+            if (request !== fileRequest || find('#bp-file-search').value.trim() !== query) { return; }
             searchToken = result.token;
             find('.bp-tree-scroll').classList.add('bp-tree-search-results');
             const body = find('[data-source-rows]'); body.replaceChildren();
@@ -543,10 +546,19 @@
             find('[data-search-more]').hidden = result.done;
             find('.bp-tree-scroll').scrollTop = 0;
             const count = bucketpilotUI.t(result.entries.length === 1 ? '@count match' : '@count matches', {'@count': result.entries.length});
-            const searchStatus = result.limited ? bucketpilotUI.t('Search limit reached. More matches may exist.') : (result.done ? '' : bucketpilotUI.t('Search more folders to continue.'));
+            const searchStatus = !result.done ? bucketpilotUI.t('Search more folders to continue.')
+              : result.limited ? bucketpilotUI.t('Search limit reached. More matches may exist.') : '';
             find('[data-tree-feedback]').textContent = [count, searchStatus].filter(Boolean).join(' · ');
             if (result.skipped) { find('[data-tree-feedback]').textContent += ` ${result.skipped} ${bucketpilotUI.t('unavailable folders skipped')}.`; }
-            if (!result.entries.length) { body.append(node('tr')); const cell = node('td', bucketpilotUI.t(result.done ? 'No matching files or folders.' : 'No matches yet.')); cell.colSpan = 3; body.lastChild.append(cell); }
+            if (!result.entries.length) {
+              const row = node('tr');
+              const message = !result.done ? 'No matches yet.' : result.limited || result.skipped
+                ? 'No matches in the folders searched.' : 'No matching files or folders.';
+              const cell = node('td', bucketpilotUI.t(message));
+              cell.colSpan = 3;
+              row.append(cell);
+              body.append(row);
+            }
             syncTree();
           }
           catch (error) { if (error.name !== 'AbortError') { find('[data-tree-feedback]').textContent = error.message; find('[data-tree-retry]').hidden = false; } }
@@ -578,15 +590,24 @@
           find('[data-weekly-field]').hidden = frequency !== 'weekly';
           find('[data-monthly-field]').hidden = frequency !== 'monthly';
           find('[data-time-field]').hidden = !frequency || frequency === 'now';
+          find('#bp-run-date').disabled = frequency !== 'once';
           find('#bp-run-date').required = frequency === 'once';
+          find('#bp-weekday').disabled = frequency !== 'weekly';
+          find('#bp-monthday').disabled = frequency !== 'monthly';
+          find('#bp-monthday').required = frequency === 'monthly';
           find('#bp-run-time').required = !!frequency && frequency !== 'now';
           find('#bp-run-time').disabled = !frequency || frequency === 'now';
         };
-        const saveTiming = () => { window.clearTimeout(nameTimer); return command('timing', {name: find('#bp-plan-name').value, schedule: {
-          frequency: find('#bp-frequency').value, timezone: find('#bp-timezone').value,
-          date: find('#bp-run-date').value, time: find('#bp-run-time').value,
-          weekday: Number(find('#bp-weekday').value), monthday: Number(find('#bp-monthday').value), automatic: false
-        }}); };
+        const saveTiming = () => {
+          window.clearTimeout(nameTimer);
+          const frequency = find('#bp-frequency').value;
+          const schedule = {...draft.data.schedule, frequency, timezone: find('#bp-timezone').value};
+          if (frequency !== 'now') { schedule.time = find('#bp-run-time').value; }
+          if (frequency === 'once') { schedule.date = find('#bp-run-date').value; }
+          if (frequency === 'weekly') { schedule.weekday = Number(find('#bp-weekday').value); }
+          if (frequency === 'monthly') { schedule.monthday = Number(find('#bp-monthday').value); }
+          return command('timing', {name: find('#bp-plan-name').value, schedule});
+        };
         let folderRequest = 0; const createdFolders = new Set();
         const loadFolders = async (prefix = '', page = 0, append = false) => {
           const token = ++folderRequest;
@@ -749,7 +770,7 @@
           nameTimer = window.setTimeout(async () => { try { await command('name', {name}); if (timingDirty && timingControlsValid()) { await saveTiming(); } } catch {} }, 500);
         });
         const timingChanged = () => {
-          find('[data-schedule-error]').hidden = true;
+          if (!blocked) { find('[data-schedule-error]').hidden = true; }
           timingVersion++; timingDirty = true; timingVisibility(); renderSelection(); window.clearTimeout(timingTimer);
           if (timingControlsValid()) { timingTimer = window.setTimeout(() => saveTiming().catch(() => {}), 450); }
         };
@@ -757,7 +778,6 @@
         find('[data-schedule-form]').addEventListener('change', timingChanged);
         find('#bp-run-time').addEventListener('input', () => { timeTouched = true; });
         find('#bp-timezone').addEventListener('change', () => { if (!config().editing && !timeTouched) { find('#bp-run-time').value = currentTime(find('#bp-timezone').value); } });
-        find('#bp-frequency').addEventListener('change', timingVisibility);
         find('[data-schedule-form]').addEventListener('submit', (event) => { event.preventDefault(); saveTiming().catch(() => {}); });
         find('[data-review-builder]').addEventListener('click', async () => {
           try {
