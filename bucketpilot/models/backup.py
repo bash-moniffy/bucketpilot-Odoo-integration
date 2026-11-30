@@ -1,7 +1,11 @@
 import logging
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from datetime import timedelta, timezone
+from itertools import islice
 from pathlib import Path
+from queue import LifoQueue
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -11,7 +15,7 @@ from odoo import api, fields, models
 from odoo.tools import SQL
 
 from ..calendar import next_run
-from ..storage import BackupError, BucketPilotAPI, Credential, Sources, fingerprint, selected, stream_digest
+from ..storage import BackupError, BucketPilotAPI, Credential, RateLimited, Sources, fingerprint, http_session, selected, stream_digest
 
 _logger = logging.getLogger(__name__)
 MAIL_TEMPLATES = Environment(
@@ -35,7 +39,47 @@ FREQUENCY_LABELS = {
 ACTIVE = ("pending", "queued", "scanning", "running")
 TERMINAL = ("completed", "completed_with_errors", "failed", "cancelled")
 TRANSIENT = ("temporary",)
+CONNECTION_ERRORS = ("connection_changed", "settings_changed", "access", "missing")
+UPLOAD_WORKERS = 8
+TRANSFER_BATCH_SIZE = 4 * UPLOAD_WORKERS
+BUCKET_CHECK_INTERVAL = 30
 RUN_STATES = [(state, state.replace("_", " ").capitalize()) for state in (*ACTIVE, *TERMINAL)]
+
+
+def transfer_file(sessions, sources, api_key, bucket, path, key, phase):
+    """Perform file and network I/O without sharing an Odoo cursor across threads."""
+    if len(key.encode()) > 1024:
+        raise BackupError("The object key exceeds the storage length limit.")
+    session_pair = sessions.get()
+    try:
+        client = BucketPilotAPI(api_key, api_session=session_pair[0], storage_session=session_pair[1])
+        if phase == "put":
+            client.confirm(bucket["id"], key)
+            return {"state": "done"}
+        with sources.snapshot(path) as (stream, size):
+            checksum = stream_digest(stream, "sha256")
+            uploaded = False
+            if phase == "posting":
+                # An interrupted POST may already have written this object. Never POST it again.
+                try:
+                    meta = client.metadata(bucket["id"], key)
+                except BackupError as issue:
+                    if issue.code != "missing":
+                        raise
+                else:
+                    stream.seek(0)
+                    # The snapshot is private, so it can also hold the remote bytes for comparison.
+                    stream.truncate()
+                    client.download(bucket["id"], key, bucket["provider"], stream, size, version=meta.get("versionId"))
+                    if stream_digest(stream, "sha256") != checksum:
+                        raise BackupError("An object at this path differs from the source. The existing object was preserved.",
+                                          "conflict")
+                    uploaded = True
+            if not uploaded:
+                client.put(bucket["id"], key, bucket["provider"], stream, size)
+        return {"state": "put", "size": size, "object_key": key, "content_sha256": checksum}
+    finally:
+        sessions.put(session_pair)
 
 
 def timestamp(value):
@@ -101,13 +145,18 @@ class BackupPlan(models.Model):
         self.ensure_one()
         now = fields.Datetime.now()
         original = snapshot or self
+        config = {**original.config, "destination_source_folder": None, "destination_flat_files": None}
+        for key in ("archive_upload", "grouped_upload", "index_requested", "confirm_individually"):
+            config.pop(key, None)
         run = self.env["bucketpilot.run"].create({
             "plan_id": self.id, "plan_public_id": self.public_id, "name": original.name,
-            "config": {**original.config, "destination_source_folder": None, "destination_flat_files": None},
+            "config": config,
             "credential": original.credential, "identity": original.identity,
             "execution_type": execution_type, "requested": now, "bucket_identity": original.identity,
         })
         self.last_date = now
+        if execution_type == "manual":
+            self.env.ref("bucketpilot.cron_bucketpilot").sudo()._trigger()
         return run
 
 
@@ -155,11 +204,11 @@ class BackupRun(models.Model):
     def _set_terminal(self, state, error=False):
         self.write({"state": state, "finished": fields.Datetime.now(), "error": error, "next_retry": False})
 
-    def _bound_api(self):
+    def _bound_api(self, api_session):
         key = Credential(self.env.cr.dbname).read()
         if not key or fingerprint(key) != self.credential:
             raise BackupError("Restore the original API key to continue.", "connection_changed")
-        return BucketPilotAPI(key)
+        return BucketPilotAPI(key, api_session=api_session)
 
     def _check_remote(self, client):
         bucket = self.config["bucket"]
@@ -269,13 +318,25 @@ class BackupRun(models.Model):
         object_path = (self.config.get("destination_flat_files") or {}).get(item.path, relative_path)
         return self.prefix + object_path if self.prefix else ""
 
-    def _file(self, sources, client, bucket):
+    def _transfer_batch(self, sources, client, bucket, transfers, sessions, deadline):
         now = fields.Datetime.now()
         items = self.env["bucketpilot.item"]
-        domain = [("run_id", "=", self.id), ("kind", "=", "file"), ("state", "in", ("pending", "put"))]
-        item = items.search(domain + ["|", ("next_retry", "=", False), ("next_retry", "<=", now)],
-                            order="id", limit=1)
-        if not item:
+        files = [("run_id", "=", self.id), ("kind", "=", "file")]
+        if self.config.get("archive_upload"):
+            # Finish confirming an archive already uploaded by the previous version.
+            archives = files + [("state", "=", "put"), ("offset", ">", 0)]
+            uploaded = items.search(archives, order="id", limit=1)
+            if uploaded:
+                client.confirm(bucket["id"], uploaded.object_key)
+                items.search(archives + [("object_key", "=", uploaded.object_key)]).write({
+                    "state": "done", "attempts": 1, "next_retry": False, "error": False,
+                })
+                self.write({"attempts": 0, "next_retry": False, "error": False})
+                return
+        domain = files + [("state", "in", ("pending", "posting", "put"))]
+        batch = items.search(domain + ["|", ("next_retry", "=", False), ("next_retry", "<=", now)],
+                             order="id", limit=TRANSFER_BATCH_SIZE)
+        if not batch:
             waiting = items.search(domain, order="next_retry", limit=1)
             if waiting:
                 self.next_retry = waiting.next_retry
@@ -286,36 +347,57 @@ class BackupRun(models.Model):
             return
         self.next_retry = False
         self.error = False
-        try:
-            key = self._object_key(item)
-            if len(key.encode()) > 1024:
-                raise BackupError("The object key exceeds the storage length limit.")
-            if item.state == "pending":
-                with sources.snapshot(item.path) as (stream, size):
-                    checksum = stream_digest(stream, "sha256")
-                    client.put(bucket["id"], key, bucket["provider"], stream, size)
-                item.write({"size": size, "object_key": key, "content_sha256": checksum, "state": "put",
-                            "attempts": 0, "error": False, "next_retry": False})
-            else:
-                client.confirm(bucket["id"], key)
-                item.write({"state": "done", "attempts": item.attempts + 1, "error": False, "next_retry": False})
-        except BackupError as issue:
-            if issue.code in ("connection_changed", "settings_changed", "access", "missing"):
-                raise
-            attempts = item.attempts + 1
-            retry = issue.code in TRANSIENT and attempts < 5
-            item.write({"attempts": attempts, "error": str(issue), "state": item.state if retry else "failed", "failed_phase": item.state,
-                        "next_retry": now + timedelta(seconds=max(issue.delay, 30 * 2**attempts)) if retry else False})
+        pending = iter(batch)
+        jobs = {}
 
-    def _step(self, verified):
+        def submit(item):
+            job = transfers.submit(transfer_file, sessions, sources, client.key, bucket, item.path,
+                                   self._object_key(item), item.state)
+            jobs[job] = item
+
+        for item in islice(pending, UPLOAD_WORKERS):
+            submit(item)
+        pause = None
+        while jobs:
+            completed, _ = wait(jobs, return_when=FIRST_COMPLETED)
+            for job in completed:
+                item = jobs.pop(job)
+                try:
+                    result = job.result()
+                except RateLimited as issue:
+                    if not isinstance(pause, RateLimited) or issue.delay > pause.delay:
+                        pause = issue
+                except BackupError as issue:
+                    if issue.code in CONNECTION_ERRORS:
+                        pause = pause or issue
+                    else:
+                        self._checkpoint_transfer_failure(item, issue)
+                else:
+                    attempts = item.attempts + 1 if item.state == "put" else 0
+                    item.write({**result, "attempts": attempts, "error": False, "next_retry": False})
+            if not pause and time.monotonic() < deadline:
+                for item in islice(pending, len(completed)):
+                    submit(item)
+        if pause:
+            raise pause
+
+    def _checkpoint_transfer_failure(self, item, issue):
+        attempts = item.attempts + 1
+        retry = issue.code in TRANSIENT and attempts < 5
+        item.write({"attempts": attempts, "error": str(issue), "state": item.state if retry else "failed",
+                    "failed_phase": item.state,
+                    "next_retry": fields.Datetime.now() + timedelta(seconds=max(issue.delay, 30 * 2**attempts))
+                    if retry else False})
+
+    def _step(self, verified, transfers, sessions, api_session, deadline):
         now = fields.Datetime.now()
         try:
             sources = Sources(self.env.cr.dbname)
             sources.verify(self.config)
-            client = self._bound_api()
+            client = self._bound_api(api_session)
             if self.state in ("pending", "queued"):
                 bucket = self._check_remote(client)
-                verified[self.id] = bucket
+                verified[self.id] = (time.monotonic(), bucket)
                 with sources.opened("", True):
                     pass
                 if not self.prefix:
@@ -324,13 +406,20 @@ class BackupRun(models.Model):
             elif self.state == "scanning":
                 self._scan(sources)
             elif self.state == "running":
-                bucket = verified.get(self.id)
-                if not bucket:
+                checked_at, bucket = verified.get(self.id, (0, None))
+                if not bucket or time.monotonic() - checked_at >= BUCKET_CHECK_INTERVAL:
                     bucket = self._check_remote(client)
-                    verified[self.id] = bucket
-                self._file(sources, client, bucket)
+                    verified[self.id] = (time.monotonic(), bucket)
+                    if self.attempts and not self.config.get("archive_upload"):
+                        self.attempts = 0
+                self._transfer_batch(sources, client, bucket, transfers, sessions, deadline)
+        except RateLimited as issue:
+            verified.pop(self.id, None)
+            self.write({"error": "BucketPilot rate limit reached. Backup will resume automatically.",
+                        "next_retry": fields.Datetime.now() + timedelta(seconds=max(issue.delay, 60))})
         except BackupError as issue:
-            if issue.code in ("connection_changed", "settings_changed", "access", "missing"):
+            verified.pop(self.id, None)
+            if issue.code in CONNECTION_ERRORS:
                 reasons = {"access": "access_unavailable", "missing": "bucket_missing"}
                 self.plan_id.hold = reasons.get(issue.code, issue.code)
                 self.write({"error": str(issue), "next_retry": now + timedelta(minutes=1)})
@@ -436,8 +525,19 @@ class BackupRun(models.Model):
 
     @api.model
     def _cron_process(self):
-        deadline = time.monotonic() + 12
-        verified = {}
+        with ExitStack() as resources:
+            api_session = resources.enter_context(http_session())
+            sessions = LifoQueue(maxsize=UPLOAD_WORKERS)
+            for _ in range(UPLOAD_WORKERS):
+                sessions.put((resources.enter_context(http_session()), resources.enter_context(http_session())))
+            transfers = resources.enter_context(ThreadPoolExecutor(max_workers=UPLOAD_WORKERS))
+            self._process_batches(transfers, sessions, api_session)
+
+    def _process_batches(self, transfers, sessions, api_session):
+        deadline = time.monotonic() + 8
+        processed = 0
+        # Odoo reuses its cron cursor for a bounded series of callbacks.
+        verified = self.env.cr.cache.setdefault("bucketpilot.verified_buckets", {})
         while time.monotonic() < deadline:
             with self.env.registry.cursor() as cr:
                 env = api.Environment(cr, self.env.uid, self.env.context)
@@ -447,7 +547,8 @@ class BackupRun(models.Model):
                     return
                 cr.execute("SELECT pg_advisory_xact_lock_shared(hashtext('bucketpilot.connection'))")
                 now = fields.Datetime.now()
-                worker._schedule_due(now)
+                if not processed:
+                    worker._schedule_due(now)
                 cr.execute(SQL("""
                     SELECT id FROM bucketpilot_run
                     WHERE state IN %s AND (next_retry IS NULL OR next_retry <= %s)
@@ -457,7 +558,8 @@ class BackupRun(models.Model):
                 result = cr.fetchone()
                 if result:
                     run = worker.browse(result[0])
-                    run._step(verified)
+                    run._step(verified, transfers, sessions, api_session, deadline)
+                    processed += 1
                 try:
                     with cr.savepoint():
                         for report in worker.search([("state", "in", TERMINAL), ("archived", "=", False),
@@ -468,6 +570,15 @@ class BackupRun(models.Model):
                 cr.commit()
                 if not result:
                     return
+        with self.env.registry.cursor() as cr:
+            worker = api.Environment(cr, self.env.uid, self.env.context)[self._name]
+            remaining = worker.search_count([("state", "in", ACTIVE), "|", ("next_retry", "=", False),
+                                             ("next_retry", "<=", fields.Datetime.now())])
+        cron = self.env["ir.cron"]
+        cron._notify_progress(done=processed, remaining=remaining)
+        if remaining and self.env.context.get("cron_id"):
+            # Wake the scheduler after Odoo's bounded series of callbacks.
+            self.env.cr.postcommit.add(cron._notifydb)
 
 
 class BackupItem(models.Model):
@@ -480,7 +591,8 @@ class BackupItem(models.Model):
     content_sha256 = fields.Char()
     kind = fields.Selection([("directory", "Directory"), ("file", "File")], required=True)
     state = fields.Selection([(key, title) for key, title in (
-        ("pending", "Pending"), ("put", "Uploaded, awaiting confirmation"), ("done", "Confirmed"),
+        ("pending", "Pending"), ("posting", "Uploading"),
+        ("put", "Uploaded, awaiting confirmation"), ("done", "Confirmed"),
         ("skipped", "Skipped"), ("failed", "Failed"))], default="pending", required=True, index=True)
     failed_phase = fields.Char()
     size = fields.Integer()

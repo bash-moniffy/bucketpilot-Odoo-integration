@@ -22,7 +22,7 @@
 3. Choose **Run Now** or set a schedule, then review and confirm.
 4. Follow the result in **Backup History**. Odoo's **BucketPilot: Process backup requests** scheduled action handles the backup even when your browser is closed. For your first test, use a non-sensitive sample file in a separate test installation and an authorized test bucket.
 
-Files selected individually go directly into the dated destination. Selecting a folder keeps the paths inside it.
+Backups store each file separately and preserve the paths inside selected folders. Individually selected files go directly into the dated destination. BucketPilot confirms and indexes each file after upload.
 
 The filestore contains attachments stored on disk, under Odoo's internal file names. PostgreSQL records and attachments stored in the database require a database backup. Git is not required.
 

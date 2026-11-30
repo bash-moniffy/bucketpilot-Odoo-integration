@@ -1,22 +1,22 @@
 import json
-import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from babel.dates import format_datetime
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from werkzeug.exceptions import BadRequest, Forbidden, NotFound
 
-from odoo import http
+from odoo import fields, http
 from odoo.http import request
 
 from ..calendar import TIMEZONES
 from ..builder import Builder, Conflict, STATUSES, TONES, page_slice, public_id, value_text
 from ..models.backup import ACTIVE, TERMINAL, human_bytes, timestamp
-from ..models.restore import ITEM_STATES, RESTORE_STATES
+from ..models.restore import ITEM_STATES, RESTORE_ACTIVE, RESTORE_STATES
 from ..storage import BackupError
 
 
@@ -62,10 +62,13 @@ def number(value, default, max_value=100000):
     return min(int(value), max_value)
 
 
-def date_text(stamp, zone="UTC"):
+def date_text(stamp, zone="UTC", *, am_pm=False):
     if not stamp:
         return "—"
-    return datetime.fromtimestamp(stamp, timezone.utc).astimezone(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M")
+    local_time = datetime.fromtimestamp(stamp, timezone.utc).astimezone(ZoneInfo(zone))
+    if am_pm:
+        return format_datetime(local_time, "MMM d, y, h:mm a", locale="en_US")
+    return local_time.strftime("%Y-%m-%d %H:%M")
 
 
 class BucketPilot(http.Controller):
@@ -115,7 +118,7 @@ class BucketPilot(http.Controller):
                 "disconnected": "Disconnected. No API key is stored.",
             }.get(connection["status"], connection.get("message") or connection["label"])
         _, title, description = NAV[active]
-        recent = builder.env.ref("bucketpilot.cron_bucketpilot").lastcall
+        worker_notice = self._backup_worker_notice(builder.env) if template in ("builder.html", "records.html") else ""
         content = TEMPLATES.get_template("shell.html").render(
             active=active, template=template, title=values.pop("title", title),
             embedded=request.httprequest.headers.get("Sec-Fetch-Dest") in ("iframe", "frame"),
@@ -124,12 +127,26 @@ class BucketPilot(http.Controller):
             connection=connection,
             navigation=[dict(url=url, label=label, active=active == key)
                         for key, (url, label, _) in NAV.items() if admin or key not in CONNECTION_PAGES | {"restores"}],
-            worker_recent=bool(recent and time.time() - recent.replace(tzinfo=timezone.utc).timestamp() < 150),
+            worker_notice=worker_notice,
             settings=options, csrf=csrf, timezones=sorted(TIMEZONES), **values)
         return request.make_response(content, headers=[
             ("Content-Type", "text/html; charset=utf-8"), ("X-Frame-Options", "SAMEORIGIN"),
             ("Content-Security-Policy", "frame-ancestors 'self'"), *NO_CACHE,
         ])
+
+    @staticmethod
+    def _backup_worker_notice(env):
+        cron = env.ref("bucketpilot.cron_bucketpilot").sudo()
+        if not cron.active:
+            return "The BucketPilot backup scheduled action is disabled in Odoo."
+        cutoff = fields.Datetime.now() - timedelta(seconds=150)
+        if cron.lastcall and cron.lastcall >= cutoff:
+            return ""
+        # Odoo records each callback while leaving lastcall unchanged for partially completed jobs.
+        active_batch = env["ir.cron.progress"].sudo().search_count(
+            [("cron_id", "=", cron.id), ("create_date", ">=", cutoff)], limit=1,
+        )
+        return "" if active_batch else "Odoo has not run the BucketPilot backup scheduled action recently."
 
     def _json(self, data, status=200):
         return request.make_json_response(data, headers=NO_CACHE, status=status)
@@ -328,7 +345,6 @@ class BucketPilot(http.Controller):
             return redirect
         try:
             run = builder.run(run_id)
-            page = number(params.get("page"), 0)
         except BackupError:
             raise NotFound() from None
         progress = self._progress(builder, run)
@@ -336,33 +352,79 @@ class BucketPilot(http.Controller):
         zone = run.config["schedule"]["timezone"]
         route = f"/bucketpilot/history/{run.public_id}"
         progress.update(bucket=run.config["bucket"]["name"], provider=run.config["bucket"]["provider"],
+                        archive_upload=run.config.get("archive_upload", False),
                         timezone=zone, source_count=len(rules),
                         sources=[(group, [rule for rule in rules if rule["include"] == include])
                                  for group, include in (("included", True), ("excluded", False))],
-                        dates={key: date_text(progress[key], zone) for key in ("created", "started", "completed", "activity")},
+                        dates={key: date_text(progress[key], zone, am_pm=True)
+                               for key in ("created", "started", "completed", "activity")},
                         processed_bytes=human_bytes(progress["processed_bytes"]))
-        links = dict(history="/bucketpilot/history", cancel=route + "/cancel", resume=route + "/resume",
-                     refresh=route + (f"?page={page}" if page else ""))
+        links = dict(history="/bucketpilot/history", cancel=route + "/cancel", resume=route + "/resume")
         settings = {"bucketpilotBackupProgress": route + "/progress", "bucketpilotBackupTimezone": zone}
         if progress["waiting"]:
             progress["next_retry_date"] = date_text(progress["next_attempt"])
             return self._page(builder, admin, "history", "backup-request.html", title="Backup request details",
                               links=links, backup=progress, route=route, settings=settings)
-        domain = [("run_id", "=", run.id), ("kind", "=", "file")]
-        total = builder.Item.search_count(domain)
-        page = min(page, max(0, (total - 1) // 25))
-        items = builder.Item.search(domain, limit=25, offset=25 * page, order="id")
-        restore_enabled = (
-            admin and not builder.sources.custom and run.state in TERMINAL and progress["successful"]
-            and run.config.get("source_binding") == builder.sources.binding
-        )
-        restore_route = route + "/restore"
+        try:
+            activity = self._file_activity(builder, admin, run, route, params)
+        except BackupError as issue:
+            raise BadRequest(str(issue)) from None
         return self._page(builder, admin, "history", "backup-detail.html", title="Backup details",
-                          links=links, backup=progress, items=items, page=page, total=total, route=route,
-                          object_keys={item.id: run._object_key(item)
-                                       if item.object_key or item.state in ("put", "done") else "" for item in items},
-                          restore_route=restore_route, restore_enabled=restore_enabled,
-                          human_bytes=human_bytes, settings=settings)
+                          links=links, backup=progress, settings=settings, **activity)
+
+    def _search_file_activity(self, model, domain, search_fields, route, params):
+        size = number(params.get("size"), 10, 50)
+        if size not in (10, 25, 50):
+            raise BackupError("Choose 10, 25 or 50 rows per page.")
+        query = value_text(params.get("q", ""), 100)
+        state_labels = dict(model._fields["state"].selection)
+        status = params.get("status", "")
+        status = status if status in state_labels else ""
+        if query:
+            pattern = "%" + query.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_") + "%"
+            domain.extend(["|", *((field, "=ilike", pattern) for field in search_fields)])
+        if status:
+            domain.append(("state", "=", status))
+        total = model.search_count(domain)
+        pages = max(1, (total + size - 1) // size)
+        page = min(number(params.get("page"), 0), pages - 1)
+        items = model.search(domain, limit=size, offset=page * size, order="id")
+        return dict(items=items, query=query, status=status, state_labels=state_labels, page=page,
+                    pages=pages, size=size, total=total, route=route,
+                    page_url=route + "?" + urlencode({"q": query, "status": status, "size": size}))
+
+    def _file_activity(self, builder, admin, run, route, params):
+        file_domain = [("run_id", "=", run.id), ("kind", "=", "file")]
+        activity = self._search_file_activity(builder.Item, list(file_domain), ("path", "object_key"), route, params)
+        restore_enabled = (
+            admin and not builder.sources.custom and run.state in TERMINAL
+            and run.config.get("source_binding") == builder.sources.binding
+            and builder.Item.search_count(file_domain + [("state", "=", "done")], limit=1)
+        )
+        return dict(activity, file_rows_template="backup-file-rows.html",
+                    file_headers=("Source", "Destination", "Status", "Size", "Attempts / retry", "Issue"),
+                    file_region_label="Backup file activity",
+                    object_keys={item.id: run._object_key(item)
+                                 if item.object_key or item.state in ("put", "done") else "" for item in activity["items"]},
+                    restore_route=route + "/restore", restore_enabled=restore_enabled, human_bytes=human_bytes)
+
+    def _file_activity_json(self, activity):
+        html = TEMPLATES.get_template(activity["file_rows_template"]).render(**activity)
+        return self._json({"html": html, "page": activity["page"], "pages": activity["pages"],
+                           "total": activity["total"]})
+
+    @http.route("/bucketpilot/history/<string:run_id>/files", auth="user", type="http", methods=["GET"])
+    def detail_files(self, run_id, **params):
+        builder, admin = self._access()
+        try:
+            run = builder.run(run_id)
+        except BackupError:
+            raise NotFound() from None
+        try:
+            activity = self._file_activity(builder, admin, run, f"/bucketpilot/history/{run.public_id}", params)
+        except BackupError as issue:
+            return self._json({"error": str(issue)}, 422)
+        return self._file_activity_json(activity)
 
     @http.route("/bucketpilot/history/<string:run_id>/restore", auth="user", type="http", methods=["GET", "POST"])
     def restore_request(self, run_id, **params):
@@ -432,32 +494,53 @@ class BucketPilot(http.Controller):
         items = restore.env["bucketpilot.restore.item"]
         return items.search([("restore_id", "=", restore.id)], offset=page * 25, limit=25)
 
+    def _restore_file_activity(self, restore, params):
+        route = f"/bucketpilot/restores/{restore.public_id}"
+        activity = self._search_file_activity(restore.env["bucketpilot.restore.item"],
+                                              [("restore_id", "=", restore.id)], ("source_path", "object_key"),
+                                              route, params)
+        return dict(activity, file_rows_template="restore-file-rows.html",
+                    file_headers=("Restore from (bucket)", "Restore to (original path)", "Status", "Details"),
+                    file_region_label="Restore file activity", file_table_class="bp-restore-table",
+                    restore_active=restore.state in RESTORE_ACTIVE)
+
     @http.route("/bucketpilot/restores/<string:restore_id>", auth="user", type="http", methods=["GET"])
     def restore_detail(self, restore_id, **params):
         builder, admin = self._access(admin=True)
         if redirect := self._open_in_odoo():
             return redirect
         restore = self._restore_record(builder, restore_id)
-        page = number(params.get("page"), 0)
-        route = f"/bucketpilot/restores/{restore.public_id}"
+        try:
+            activity = self._restore_file_activity(restore, params)
+        except BackupError as issue:
+            raise BadRequest(str(issue)) from None
         return self._page(
-            builder, admin, "restores", "restore-detail.html", title="Restore details", route=route,
-            restore=restore, page=page, report=restore._summary(), items=self._restore_files(restore, page),
-            states=dict(ITEM_STATES), started=date_text(timestamp(restore.started), builder.zone),
+            builder, admin, "restores", "restore-detail.html", title="Restore details",
+            restore=restore, report=restore._summary(), started=date_text(timestamp(restore.started), builder.zone),
             finished=date_text(timestamp(restore.finished), builder.zone),
-            settings={"bucketpilotRestore": f"{route}/progress?page={page}"},
+            settings={"bucketpilotRestore": activity["route"] + "/progress?summary_only=1"}, **activity,
         )
+
+    @http.route("/bucketpilot/restores/<string:restore_id>/files", auth="user", type="http", methods=["GET"])
+    def restore_detail_files(self, restore_id, **params):
+        builder, _ = self._access(admin=True)
+        restore = self._restore_record(builder, restore_id)
+        try:
+            return self._file_activity_json(self._restore_file_activity(restore, params))
+        except BackupError as issue:
+            return self._json({"error": str(issue)}, 422)
 
     @http.route("/bucketpilot/restores/<string:restore_id>/progress", auth="user", type="http", methods=["GET"])
     def restore_progress(self, restore_id, **params):
         builder, _ = self._access(admin=True)
         restore = self._restore_record(builder, restore_id)
+        report = {**restore._summary(), "started": date_text(timestamp(restore.started), builder.zone),
+                  "finished": date_text(timestamp(restore.finished), builder.zone)}
+        if params.get("summary_only") == "1":
+            return self._json(report)
         rows = self._restore_files(restore, number(params.get("page"), 0))
         states = dict(ITEM_STATES)
-        return self._json({**restore._summary(),
-                           "started": date_text(timestamp(restore.started), builder.zone),
-                           "finished": date_text(timestamp(restore.finished), builder.zone),
-                           "items": [
+        return self._json({**report, "items": [
             {"id": row.id, "state": row.state, "label": states[row.state], "error": row.error or "",
              "created_folders": row.created_folders or [], "source_path": row.source_path, "object_key": row.object_key}
             for row in rows

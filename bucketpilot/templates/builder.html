@@ -1,5 +1,5 @@
 <div class="bp-builder" data-bp-builder>
-  {% if not worker_recent %}<p class="bp-notice" role="status">{{ 'No recent independent worker was detected. Requests stay pending until the Odoo scheduled action runs; opening this page does not process backups.' }}</p>{% endif %}
+  {% if worker_notice %}<p class="bp-notice" role="status">{{ worker_notice }}</p>{% endif %}
   {% if editing %}<div class="bp-edit-page-context"><div><strong>{{ 'Editing saved plan' }}</strong><span>{{ edit_name }}</span></div></div>{% endif %}
   {% if source_review %}<p class="bp-notice" role="status">{{ 'The backup source changed. Select files or folders from the current source, then save the plan.' }}</p>{% endif %}
   <div class="bp-builder-toolbar"><div><span class="bp-draft-label">{{ 'PLAN EDITOR' if editing else 'BACKUP BUILDER' }}</span><p>{{ 'Select sources on the left. Configure and review your backup on the right.' }}</p></div><span class="bp-save-state" role="status" aria-live="polite" data-save-state>{{ 'Loading draft…' }}</span>{% with attribute_name='data-reload-draft', title='Reload the saved backup draft' %}{% include 'refresh.html' %}{% endwith %}</div>

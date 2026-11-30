@@ -1,0 +1,14 @@
+{% for item in items %}
+  <tr>
+    <td><code>{{ item.object_key }}</code></td>
+    <td><code>{{ item.source_path }}</code></td>
+    <td><span class="bp-restore-badge" data-state="{{ item.state }}">{{ state_labels[item.state] }}</span></td>
+    <td>
+      {% if item.error %}{{ item.error }}{% endif %}
+      {% if item.created_folders %}<div class="bp-restore-secondary">Created {{ item.created_folders|join(', ') }}</div>
+      {% elif not item.error %}—{% endif %}
+    </td>
+  </tr>
+{% else %}
+  <tr><td colspan="4">{% if query or status %}No files match these filters.{% elif restore_active %}The worker will list the files here once it starts.{% else %}No file activity yet.{% endif %}</td></tr>
+{% endfor %}

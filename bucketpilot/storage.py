@@ -25,6 +25,27 @@ class BackupError(Exception):
         self.delay = delay
 
 
+class RateLimited(BackupError):
+    def __init__(self, delay):
+        super().__init__("BucketPilot rate limit reached. Try again later.", "temporary", delay)
+
+
+@contextmanager
+def http_session(existing=None):
+    if existing is not None:
+        yield existing
+        return
+    with requests.Session() as session:
+        session.trust_env = False
+        yield session
+
+
+def transport_error(service, error):
+    if isinstance(error, requests.Timeout):
+        return f"{service} did not respond before the timeout."
+    return f"The connection to {service} was interrupted."
+
+
 def stream_digest(stream, algorithm):
     digest = hashlib.new(algorithm)
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -101,19 +122,29 @@ def destination(value):
 
 
 class BucketPilotAPI:
-    base = "https://bucketpilot.io/api/v1/"
+    base = "https://api.bucketpilot.io/api/v1/"
     bucket_fields = ("id", "name", "provider", "region", "awsBucketName", "objectCount",
                      "totalSizeBytes", "indexStatus", "indexedObjectCount", "lastIndexedAt", "createdAt")
 
-    def __init__(self, key):
+    def __init__(self, key, *, api_session=None, storage_session=None):
         if not key or not re.fullmatch(r"[!-~]{1,4096}", key):
             raise BackupError("Connect a valid BucketPilot API key first.", "connection_changed")
         self.key = key
+        self.api_session = api_session
+        self.storage_session = storage_session
 
     def request(self, endpoint, *, params=None, body=None, empty=False):
+        attempts = 2 if body is None else 1
+        for attempt in range(attempts):
+            try:
+                return self._request(endpoint, params, body, empty)
+            except requests.RequestException as error:
+                if attempt + 1 == attempts:
+                    raise BackupError(transport_error("the BucketPilot API", error), "temporary") from None
+
+    def _request(self, endpoint, params, body, empty):
         try:
-            with requests.Session() as session:
-                session.trust_env = False
+            with http_session(self.api_session) as session:
                 response = session.request("GET" if body is None else "POST", self.base + endpoint,
                                            params=params, json=body, headers={"Authorization": f"Bearer {self.key}",
                                            "Accept": "application/json"}, stream=True,
@@ -121,9 +152,11 @@ class BucketPilotAPI:
                 with response:
                     status = response.status_code
                     retry = response.headers.get("Retry-After", "")
-                    if status == 429 or status >= 500:
-                        raise BackupError("BucketPilot is temporarily unavailable or rate limited.", "temporary",
-                                          min(int(retry), 86400) if retry.isdigit() and len(retry) < 10 else 0)
+                    delay = min(int(retry), 86400) if retry.isascii() and retry.isdigit() and len(retry) < 10 else 0
+                    if status == 429:
+                        raise RateLimited(delay)
+                    if status >= 500:
+                        raise BackupError("BucketPilot is temporarily unavailable.", "temporary", delay)
                     if status == 404:
                         raise BackupError("The requested storage entry was not found.", "missing")
                     if status in (401, 403):
@@ -131,6 +164,13 @@ class BucketPilotAPI:
                     if status not in (200, 201, 204):
                         raise BackupError(f"BucketPilot rejected the request (HTTP {status}).")
                     if empty:
+                        # Drain small replies so the connection can be reused after confirmation.
+                        try:
+                            for chunk in response.iter_content(65536):
+                                if len(chunk) == 65536:
+                                    break
+                        except requests.RequestException:
+                            pass  # The success status is enough for an operation with no result body.
                         return {}
                     chunks = bytearray()
                     for chunk in response.iter_content(65536):
@@ -138,8 +178,6 @@ class BucketPilotAPI:
                         if len(chunks) > 12_000_000:
                             raise BackupError("BucketPilot returned a response that exceeds the supported size.")
                     result = json.loads(chunks)
-        except requests.RequestException:
-            raise BackupError("BucketPilot could not be reached. Try again later.", "temporary") from None
         except (ValueError, RecursionError):
             raise BackupError("BucketPilot returned invalid data.") from None
         if not isinstance(result, dict):
@@ -237,24 +275,36 @@ class BucketPilotAPI:
     def metadata(self, bucket, key):
         return self.request(self.endpoint(bucket, "/objects/metadata"), params={"key": key})
 
-    def download(self, bucket, key, provider, stream, size, version=None, progress=None):
+    def download_url(self, bucket, key, version=None):
         body = {"key": key, "expiresIn": 600}
         if version:
             body["versionId"] = version
-        url = self.request(self.endpoint(bucket, "/objects/download"), body=body).get("downloadUrl")
+        return self.request(self.endpoint(bucket, "/objects/download"), body=body).get("downloadUrl")
+
+    def download(self, bucket, key, provider, stream, size, version=None, progress=None, *, offset=0, url=None):
+        url = url or self.download_url(bucket, key, version)
         self._signed_query(url, provider)
+        if offset and not size:
+            return
+        headers = {"Accept-Encoding": "identity"}
+        if offset:
+            end = offset + size - 1
+            headers["Range"] = f"bytes={offset}-{end}"
         try:
-            with requests.Session() as session:
-                session.trust_env = False
+            with http_session(self.storage_session) as session:
                 with session.get(url, stream=True, timeout=(5, 45), allow_redirects=False,
-                                 headers={"Accept-Encoding": "identity"}) as response:
+                                 headers=headers) as response:
                     if response.status_code == 404:
                         raise BackupError("The file was not found in the bucket.", "missing")
                     if response.status_code in (401, 403):
                         raise BackupError("Storage denied access to this file.", "access")
                     if response.status_code in (408, 429) or response.status_code >= 500:
                         raise BackupError("Storage is temporarily unavailable.", "temporary")
-                    if response.status_code != 200:
+                    if offset:
+                        content_range = response.headers.get("Content-Range", "")
+                        if response.status_code != 206 or not re.fullmatch(rf"bytes {offset}-{end}/\d+", content_range):
+                            raise BackupError("Storage did not return the recorded byte range from the backup archive.")
+                    elif response.status_code != 200:
                         raise BackupError(f"Storage rejected the download (HTTP {response.status_code}).")
                     for chunk in response.iter_content(1024 * 1024):
                         if stream.tell() + len(chunk) > size:
@@ -287,13 +337,15 @@ class BucketPilotAPI:
         else:
             headers["If-None-Match"] = "*"
         try:
-            with requests.Session() as session:
-                session.trust_env = False
+            with http_session(self.storage_session) as session:
                 with session.put(url, data=stream if size else b"", headers=headers, stream=True,
                                  timeout=(5, 45), allow_redirects=False) as response:
                     status = response.status_code
-        except requests.RequestException:
-            raise BackupError("Storage connection interrupted. A new signed URL will be requested on retry.", "temporary") from None
+                    if status in (200, 201, 204) and response.headers.get("Content-Length") == "0":
+                        # Release the connection back to the pool after consuming the empty response.
+                        _ = response.content
+        except requests.RequestException as error:
+            raise BackupError(transport_error("bucket storage", error), "temporary") from None
         if status in (409, 412):
             raise BackupError("Destination conflict or uncertain prior upload. The existing object was preserved.", "conflict")
         if status not in (200, 201, 204):

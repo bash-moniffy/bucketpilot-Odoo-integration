@@ -2,7 +2,7 @@
 
 BucketPilot lets you back up files from the Odoo filestore to a BucketPilot storage bucket from inside Odoo. Connect your workspace, choose the source files and destination, and run the backup immediately or on a schedule. Follow execution progress and file-level results in Odoo.
 
-Odoo **18.0** · Add-on version **18.0.2.1.2**
+Odoo **18.0** · Add-on version **18.0.2.3.2**
 
 ## What it does
 

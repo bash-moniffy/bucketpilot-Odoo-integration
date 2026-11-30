@@ -47,19 +47,5 @@
     </section>
   </div>
 
-  <section class="bp-card bp-restore-history">
-    <div class="bp-restore-list-head"><div><h3>File activity</h3><p>Review where each file was restored and see any issues.</p></div></div>
-    <div class="bp-table-scroll bp-restore-table"><table>
-      <thead><tr><th scope="col">Restore from (bucket)</th><th scope="col">Restore to (original path)</th><th scope="col">Result</th><th scope="col">Details</th></tr></thead>
-      <tbody data-restore-files>{% for item in items %}
-        <tr><td><code>{{ item.object_key }}</code></td><td><code>{{ item.source_path }}</code></td>
-          <td><span class="bp-restore-badge" data-state="{{ item.state }}">{{ states[item.state] }}</span></td>
-          <td>{{ item.error or '—' }}{% if item.created_folders %}<div class="bp-restore-secondary">Created {{ item.created_folders|join(', ') }}</div>{% endif %}</td></tr>
-      {% else %}<tr><td colspan="4">The worker will list the files here once it starts.</td></tr>{% endfor %}</tbody>
-    </table></div>
-    {% if page or (page + 1) * 25 < report.total %}<nav class="bp-audit-control" aria-label="Restore file pages">
-      {% if page %}<a class="button" href="?page={{ page - 1 }}">Previous</a>{% endif %}
-      {% if (page + 1) * 25 < report.total %}<a class="button" href="?page={{ page + 1 }}">Next</a>{% endif %}
-    </nav>{% endif %}
-  </section>
+  {% include 'file-activity.html' %}
 </section>
