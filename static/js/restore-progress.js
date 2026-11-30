@@ -39,46 +39,46 @@
           error.hidden = false;
         }
 
-        for (const button of document.querySelectorAll('[data-open-restore]')) {
-          button.addEventListener('click', async () => {
-            controller?.abort();
-            const request = new AbortController();
-            controller = request;
-            trigger = button;
-            url = new URL(button.dataset.openRestore, window.location.origin);
-            form.reset();
-            const mode = url.searchParams.get('mode') || 'backup';
-            find('[data-restore-title]').textContent = mode === 'file' ? 'Restore file' : 'Restore backup';
-            find('[data-restore-name]').textContent = '';
-            form.elements.namedItem('mode').value = mode;
-            form.elements.namedItem('file').value = url.searchParams.get('file') || '';
-            loading.hidden = false;
-            review.hidden = error.hidden = true;
-            submit.disabled = true;
-            dialog.showModal();
-            try {
-              const result = await json(url, {signal: request.signal});
-              if (controller !== request || !dialog.open) { return; }
-              find('[data-restore-name]').textContent = result.name;
-              find('[data-restore-bucket]').textContent = result.bucket;
-              find('[data-restore-key]').textContent = result.object_key;
-              find('[data-restore-target]').textContent = result.source_path ? result.root + '/' + result.source_path : result.root;
-              find('[data-restore-scope]').textContent =
-                bucketpilotUI.formatPlural(result.total, '@count confirmed file', '@count confirmed files');
-              const excluded = find('[data-restore-excluded]');
-              excluded.hidden = !result.excluded;
-              excluded.textContent = bucketpilotUI.formatPlural(result.excluded, '@count unconfirmed upload is excluded.',
-                '@count unconfirmed uploads are excluded.');
-              review.hidden = false;
-              submit.disabled = false;
-              reason.focus();
-            } catch (issue) {
-              if (controller === request && issue.name !== 'AbortError') { showError(issue.message); }
-            } finally {
-              if (controller === request) { loading.hidden = true; }
-            }
-          });
-        }
+        document.addEventListener('click', async (event) => {
+          const button = event.target.closest?.('[data-open-restore]');
+          if (!button) { return; }
+          controller?.abort();
+          const request = new AbortController();
+          controller = request;
+          trigger = button;
+          url = new URL(button.dataset.openRestore, window.location.origin);
+          form.reset();
+          const mode = url.searchParams.get('mode') || 'backup';
+          find('[data-restore-title]').textContent = mode === 'file' ? 'Restore file' : 'Restore backup';
+          find('[data-restore-name]').textContent = '';
+          form.elements.namedItem('mode').value = mode;
+          form.elements.namedItem('file').value = url.searchParams.get('file') || '';
+          loading.hidden = false;
+          review.hidden = error.hidden = true;
+          submit.disabled = true;
+          dialog.showModal();
+          try {
+            const result = await json(url, {signal: request.signal});
+            if (controller !== request || !dialog.open) { return; }
+            find('[data-restore-name]').textContent = result.name;
+            find('[data-restore-bucket]').textContent = result.bucket;
+            find('[data-restore-key]').textContent = result.object_key;
+            find('[data-restore-target]').textContent = result.source_path ? result.root + '/' + result.source_path : result.root;
+            find('[data-restore-scope]').textContent =
+              bucketpilotUI.formatPlural(result.total, '@count confirmed file', '@count confirmed files');
+            const excluded = find('[data-restore-excluded]');
+            excluded.hidden = !result.excluded;
+            excluded.textContent = bucketpilotUI.formatPlural(result.excluded, '@count unconfirmed upload is excluded.',
+              '@count unconfirmed uploads are excluded.');
+            review.hidden = false;
+            submit.disabled = false;
+            reason.focus();
+          } catch (issue) {
+            if (controller === request && issue.name !== 'AbortError') { showError(issue.message); }
+          } finally {
+            if (controller === request) { loading.hidden = true; }
+          }
+        });
 
         closeButtons.forEach((button) => button.addEventListener('click', () => dialog.close()));
         dialog.addEventListener('cancel', (event) => { if (pending) { event.preventDefault(); } });
@@ -121,38 +121,13 @@
     retrying: 'Waiting to retry',
   };
 
-  function resultsTable(files, items) {
-    files.replaceChildren(...items.map((item) => {
-      const row = document.createElement('tr');
-      for (const path of [item.object_key, item.source_path]) {
-        const code = document.createElement('code');
-        code.textContent = path;
-        row.insertCell().append(code);
-      }
-      const badge = document.createElement('span');
-      badge.className = 'bp-restore-badge';
-      badge.dataset.state = item.state;
-      badge.textContent = item.label;
-      row.insertCell().append(badge);
-      const details = row.insertCell();
-      details.textContent = item.error || '—';
-      if (item.created_folders.length) {
-        const folders = document.createElement('div');
-        folders.className = 'bp-restore-secondary';
-        folders.textContent = 'Created ' + item.created_folders.join(', ');
-        details.append(folders);
-      }
-      return row;
-    }));
-  }
-
   bucketpilotUI.behaviors.bucketpilotRestoreProgress = {
     attach(context) {
       once('bucketpilot-restore-progress', '[data-bp-restore][data-active="yes"]', context).forEach((root) => {
         const progress = root.querySelector('progress');
         const card = root.querySelector('.bp-restore-progress');
         const feedback = root.querySelector('[data-restore-feedback]');
-        const files = root.querySelector('[data-restore-files]');
+        const files = root.querySelector('[data-file-activity]');
         let signature;
         const refresh = async () => {
           if (!root.isConnected) { return; }
@@ -175,9 +150,9 @@
               if (field === 'label') { element.dataset.state = report.state; }
               if (field === 'error' || field === 'current_path') { element.hidden = !value; }
             });
-            const nextSignature = JSON.stringify(report.items);
-            if (report.items.length && nextSignature !== signature) {
-              resultsTable(files, report.items);
+            const nextSignature = JSON.stringify([report.state, report.prepared, report.processed, report.last_path, report.error]);
+            if (nextSignature !== signature) {
+              files.dispatchEvent(new Event('bucketpilot:refresh-file-activity'));
               signature = nextSignature;
             }
             feedback.hidden = true;

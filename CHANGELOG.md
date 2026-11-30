@@ -1,5 +1,30 @@
 # Changelog
 
+## 18.0.2.3.2
+
+- Use the dedicated BucketPilot API host. Keep conditional object uploads and per-file confirmation across supported storage providers.
+- Process restores in parallel and skip files already present before making storage requests.
+- Add file search, status filters and pagination to backup and restore details.
+- Align backup timestamps and improve scheduled worker status detection.
+
+## 18.0.2.3.1
+
+- Restore conditional uploads and individual object confirmations for Amazon S3, Cloudflare R2, and Google Cloud Storage.
+
+## 18.0.2.3.0
+
+- Reuse signed folder upload policies on Amazon S3 to cut signing requests while keeping independent objects.
+- Request one index refresh after transfers on Amazon S3, Cloudflare R2, and Google Cloud Storage, with individual confirmations as a fallback.
+
+## 18.0.2.2.1
+
+- Store each file as a separate object for new backups and retain restore support for existing ZIP backups.
+
+## 18.0.2.2.0
+
+- Package new backups in ZIP archives to reduce storage requests while keeping individual file activity and restore.
+- Start the Odoo backup scheduled action when a manual backup is queued.
+
 ## 18.0.2.1.2
 
 - Keep schedule editing available after a past one-time date is rejected, and validate only the active timing fields.

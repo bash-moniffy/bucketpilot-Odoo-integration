@@ -134,11 +134,6 @@
     font-size: 14px !important;
     margin: 0 0 6px !important;
   }
-  .bucketpilot-ui .bp-file-activity-heading p {
-    font-size: 11px !important;
-    color: var(--bp-muted) !important;
-    margin: 0 0 16px !important;
-  }
   .bucketpilot-ui .bp-backup-audit-scroll {
     max-height: 390px !important;
     overflow: auto !important;
@@ -155,11 +150,6 @@
     top: 0 !important;
     z-index: 1 !important;
     background: #f4f7fa !important;
-  }
-  .bucketpilot-ui .bp-execution-pager {
-    display: flex !important;
-    justify-content: flex-end !important;
-    margin-top: 12px !important;
   }
   .bucketpilot-ui .bp-execution-technical > summary {
     cursor: pointer !important;
@@ -204,18 +194,6 @@
   }
   .bucketpilot-ui .bp-execution-card[data-bp-tone="neutral"] {
     --bp-progress-color: #738297 !important;
-  }
-  .bucketpilot-ui .bp-file-activity-heading {
-    display: flex !important;
-    align-items: flex-start !important;
-    justify-content: space-between !important;
-    gap: 16px !important;
-  }
-  .bucketpilot-ui .bp-file-activity-heading .button {
-    flex-shrink: 0 !important;
-  }
-  .bucketpilot-ui .bp-execution-pager:empty {
-    display: none !important;
   }
   .bucketpilot-ui .bp-execution-card[data-bp-tone] {
     background: #fff !important;

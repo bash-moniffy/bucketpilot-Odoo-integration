@@ -1,0 +1,43 @@
+<section class="bp-card bp-detail-section" data-file-activity data-page="{{ page }}" data-files-url="{{ route }}/files">
+  <div class="bp-file-activity-heading"><h3>File activity</h3></div>
+  <form id="bp-file-filters" class="bp-record-filters bp-search-controls" action="{{ route }}" method="get" data-file-filters>
+    <div>
+      <label for="bp-file-search">Search</label>
+      <input id="bp-file-search" type="search" name="q" maxlength="100" value="{{ query }}" placeholder="Filename, source or destination path">
+    </div>
+    <div>
+      <label for="bp-file-status">Status</label>
+      <select id="bp-file-status" name="status">
+        <option value="">All statuses</option>
+        {% for value, label in state_labels.items() %}<option value="{{ value }}" {% if status == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    <a class="button" href="{{ route }}?size={{ size }}" data-clear-file-filters>Clear Filters</a>
+    {% with attribute_name='data-file-refresh', title='Refresh file activity' %}{% include 'refresh.html' %}{% endwith %}
+  </form>
+  <p class="bp-builder-alert" role="alert" data-file-error hidden></p>
+  <div class="bp-table-scroll bp-backup-audit-scroll {{ file_table_class|default('') }}" tabindex="0" role="region" aria-label="{{ file_region_label }}" data-file-results>
+    <table>
+      <thead><tr>
+        {% for label in file_headers %}<th scope="col">{{ label }}</th>{% endfor %}
+        {% if restore_enabled %}<th scope="col">Actions</th>{% endif %}
+      </tr></thead>
+      <tbody data-file-rows>{% include file_rows_template %}</tbody>
+    </table>
+  </div>
+  <p class="bp-results-summary" role="status" aria-live="polite" data-file-count>{{ total }} {{ 'result' if total == 1 else 'results' }} · Page {{ page + 1 }} / {{ pages }}</p>
+  <div class="bp-pagination">
+    <div class="bp-pagination-meta">
+      <div class="bp-page-size">
+        <label for="bp-file-size">Records per page</label>
+        <select id="bp-file-size" form="bp-file-filters" name="size">
+          {% for option in [10, 25, 50] %}<option value="{{ option }}" {% if size == option %}selected{% endif %}>{{ option }}</option>{% endfor %}
+        </select>
+      </div>
+    </div>
+    <nav class="bp-pager-actions" aria-label="File activity pages" {% if pages == 1 %}hidden{% endif %}>
+      <a class="button bp-page-control bp-page-previous" data-file-previous href="{{ page_url }}&amp;page={{ page - 1 }}" {% if not page %}hidden{% endif %}>Previous</a>
+      <a class="button bp-page-control bp-page-next" data-file-next href="{{ page_url }}&amp;page={{ page + 1 }}" {% if page + 1 >= pages %}hidden{% endif %}>Next</a>
+    </nav>
+  </div>
+</section>

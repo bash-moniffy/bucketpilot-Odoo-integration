@@ -1,0 +1,21 @@
+{% set tones = {'pending': 'neutral', 'posting': 'info', 'put': 'info', 'done': 'success', 'skipped': 'warning', 'failed': 'danger'} %}
+{% for item in items %}
+  <tr>
+    <td>{{ item.path }}</td>
+    <td>{{ object_keys[item.id] or '—' }}</td>
+    <td><span class="bp-job-status" data-bp-tone="{{ tones[item.state] }}">{{ state_labels[item.state] }}</span></td>
+    <td title="{{ item.size }} B">{{ human_bytes(item.size) }}</td>
+    <td>{{ item.attempts }}{% if item.next_retry %}<br><small>{{ item.next_retry }} UTC</small>{% endif %}</td>
+    <td>{{ item.error or '—' }}</td>
+    {% if restore_enabled %}
+    <td>{% if item.state == 'done' %}
+      <button type="button" class="button bp-restore-icon" data-open-restore="{{ restore_route }}?mode=file&amp;file={{ item.id }}"
+              aria-label="Restore file" title="Restore file" aria-haspopup="dialog">
+        {% with icon='restore' %}{% include 'restore-icon.html' %}{% endwith %}
+      </button>
+    {% endif %}</td>
+    {% endif %}
+  </tr>
+{% else %}
+  <tr><td colspan="{{ 7 if restore_enabled else 6 }}">{{ 'No files match these filters.' if query or status else 'No file activity yet.' }}</td></tr>
+{% endfor %}

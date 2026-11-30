@@ -1,5 +1,103 @@
 (function (bucketpilotUI, once, settings) {
   'use strict';
+  bucketpilotUI.behaviors.bucketpilotFileActivity = {
+    attach(context) {
+      once('bucketpilot-file-activity', '[data-file-activity]', context).forEach((section) => {
+        const find = (selector) => section.querySelector(selector);
+        const form = find('[data-file-filters]');
+        const search = find('#bp-file-search');
+        const status = find('#bp-file-status');
+        const size = find('#bp-file-size');
+        const clear = find('[data-clear-file-filters]');
+        const previous = find('[data-file-previous]');
+        const next = find('[data-file-next]');
+        const pager = previous.parentElement;
+        const results = find('[data-file-results]');
+        const error = find('[data-file-error]');
+        let page = Number(section.dataset.page);
+        let timer;
+        let controller;
+        let refreshPending = false;
+        let renderedHtml;
+
+        function pageAddress(params, pageNumber) {
+          const address = new URL(form.action);
+          address.search = params;
+          address.searchParams.set('page', pageNumber);
+          return address;
+        }
+
+        async function load(targetPage, quiet = false) {
+          window.clearTimeout(timer);
+          timer = undefined;
+          controller?.abort();
+          const request = new AbortController();
+          controller = request;
+          refreshPending = false;
+          const params = new URLSearchParams(new FormData(form));
+          params.set('page', targetPage);
+          const endpoint = new URL(section.dataset.filesUrl, window.location.origin);
+          endpoint.search = params;
+          error.hidden = true;
+          results.setAttribute('aria-busy', 'true');
+          try {
+            const response = await fetch(endpoint, {signal: request.signal, cache: 'no-store'});
+            const data = await response.json();
+            if (!response.ok || typeof data.html !== 'string') { throw new Error(); }
+            if (controller !== request) { return; }
+            const pageChanged = page !== data.page;
+            page = data.page;
+            if (renderedHtml !== data.html) {
+              find('[data-file-rows]').innerHTML = data.html;
+              renderedHtml = data.html;
+            }
+            if (!quiet || pageChanged) { results.scrollTop = 0; }
+            find('[data-file-count]').textContent =
+              `${bucketpilotUI.formatPlural(data.total, '@count result', '@count results')} · ${bucketpilotUI.t('Page')} ${page + 1} / ${data.pages}`;
+            previous.hidden = page === 0;
+            next.hidden = page + 1 >= data.pages;
+            pager.hidden = data.pages === 1;
+            previous.href = pageAddress(params, Math.max(0, page - 1));
+            next.href = pageAddress(params, page + 1);
+            clear.href = form.action + '?' + new URLSearchParams({size: params.get('size')});
+            if (!quiet || pageChanged) { bucketpilotUI.replaceAddress(pageAddress(params, page)); }
+          } catch (issue) {
+            if (!quiet && controller === request && issue.name !== 'AbortError') {
+              error.textContent = bucketpilotUI.t('File activity could not be loaded. Try refreshing.');
+              error.hidden = false;
+            }
+          } finally {
+            if (controller === request) {
+              controller = undefined;
+              results.removeAttribute('aria-busy');
+              if (refreshPending && !timer) { load(page, true); }
+            }
+          }
+        }
+
+        form.addEventListener('submit', (event) => { event.preventDefault(); load(0); });
+        search.addEventListener('input', () => {
+          controller?.abort();
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => load(0), 450);
+        });
+        for (const control of [status, size]) { control.addEventListener('change', () => load(0)); }
+        clear.addEventListener('click', (event) => {
+          event.preventDefault();
+          search.value = status.value = '';
+          load(0);
+        });
+        find('[data-file-refresh]').addEventListener('click', () => load(page));
+        previous.addEventListener('click', (event) => { event.preventDefault(); load(Math.max(0, page - 1)); });
+        next.addEventListener('click', (event) => { event.preventDefault(); load(page + 1); });
+        section.addEventListener('bucketpilot:refresh-file-activity', () => {
+          if (controller || timer) { refreshPending = true; }
+          else { load(page, true); }
+        });
+      });
+    },
+  };
+
   bucketpilotUI.behaviors.bucketpilotBackupProgress = {
     attach: function (context) {
       once('bucketpilot-progress', '#bucketpilot-backup-progress', context).forEach(function (element) {
@@ -37,7 +135,7 @@
             text('[data-progress-bytes]', bucketpilotUI.bucketpilotDisplay.bytes(data.processed_bytes));
             root.querySelectorAll('[data-progress-date]').forEach((target) => {
               const stamp = Number(data[target.dataset.progressDate]);
-              const value = stamp > 0 ? new Intl.DateTimeFormat(document.documentElement.lang || undefined, {timeZone: settings.bucketpilotBackupTimezone || 'UTC', dateStyle: 'medium', timeStyle: 'short'}).format(new Date(stamp * 1000)) : '—';
+              const value = stamp > 0 ? new Intl.DateTimeFormat(document.documentElement.lang || undefined, {timeZone: settings.bucketpilotBackupTimezone || 'UTC', dateStyle: 'medium', timeStyle: 'short', hour12: true}).format(new Date(stamp * 1000)) : '—';
               if (target.textContent !== value) { target.textContent = value; }
             });
             text('[data-progress-notice]', data.notice || '');

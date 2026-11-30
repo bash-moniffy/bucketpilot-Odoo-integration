@@ -1,7 +1,12 @@
 import re
 import tempfile
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from datetime import timedelta
+from functools import partial
+from itertools import islice
+from queue import LifoQueue
 
 from psycopg2.errors import UniqueViolation
 
@@ -9,7 +14,7 @@ from odoo import api, fields, models
 from odoo.tools import SQL
 
 from .backup import TERMINAL, identifier
-from ..storage import BackupError, BucketPilotAPI, Credential, MAX_FILE, Sources, path_parts, stream_digest
+from ..storage import BackupError, BucketPilotAPI, Credential, MAX_FILE, RateLimited, Sources, http_session, path_parts, stream_digest
 
 
 RESTORE_ACTIVE = ("queued", "preparing", "running")
@@ -18,10 +23,80 @@ RESTORE_STATES = [
     ("completed", "Completed"), ("completed_with_issues", "Completed with issues"), ("failed", "Failed"),
 ]
 ALREADY_ACTIVE = "A restore for this backup is already in progress. Open Restore History to follow it."
+RESTORE_BATCH_SIZE = 32
+RESTORE_WORKERS = 8
 ITEM_STATES = [
     ("pending", "Pending"), ("restored", "Restored"), ("existing", "Already exists"),
     ("missing", "Missing from bucket"), ("skipped", "Skipped"), ("failed", "Failed"),
 ]
+
+
+def publish_progress(registry, restore_id, item_id, phase, received=0):
+    with registry.cursor() as cr:
+        cr.execute(SQL("""
+            INSERT INTO bucketpilot_restore_transfer (restore_key, item_key, phase, received, updated)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (restore_key) DO UPDATE SET
+                item_key = EXCLUDED.item_key, phase = EXCLUDED.phase,
+                received = EXCLUDED.received, updated = EXCLUDED.updated
+        """, restore_id, item_id, phase, received, fields.Datetime.now()))
+        cr.commit()
+
+
+def verify_download(stream, path, digest):
+    algorithm = "sha256"
+    if not digest:
+        parts = path.split("/")
+        if len(parts) != 3 or not re.fullmatch(r"[a-f0-9]{40}", parts[-1]) or parts[1] != parts[-1][:2]:
+            return
+        algorithm, digest = "sha1", parts[-1]
+    if stream_digest(stream, algorithm) != digest:
+        raise BackupError("The file contents do not match the recorded backup.", "checksum")
+
+
+def restore_file(sources, key, bucket, item, sessions, archives, publish=None):
+    """Transfer one file using plain values and an exclusively leased HTTP session."""
+    path, object_key = item["source_path"], item["object_key"]
+    size, offset = item["size"], item["archive_offset"]
+    if not 0 <= size <= MAX_FILE:
+        raise BackupError("The recorded file size is outside the supported restore limit.")
+    api_session, storage_session = sessions.get()
+    last_update = time.monotonic()
+
+    def downloaded(received):
+        nonlocal last_update
+        now = time.monotonic()
+        if now - last_update >= .5:
+            last_update = now
+            publish("downloading", received)
+
+    try:
+        client = BucketPilotAPI(key, api_session=api_session, storage_session=storage_session)
+        url = archives.get(object_key) if offset else None
+        version = None
+        # Legacy files may lack a recorded digest. Keep version pinning for those and for archives.
+        if not url and (offset or not item["content_sha256"]):
+            version = client.metadata(bucket["id"], object_key).get("versionId")
+        if offset and not url:
+            url = client.download_url(bucket["id"], object_key, version)
+            archives[object_key] = url
+        with tempfile.TemporaryFile(dir=sources.root.parent) as stream:
+            if publish:
+                publish("downloading")
+            client.download(bucket["id"], object_key, bucket["provider"], stream, size, version=version,
+                            progress=downloaded if publish else None, offset=offset, url=url)
+            verify_download(stream, path, item["content_sha256"])
+            if publish:
+                publish("saving", size)
+            created = item["created_folders"]
+            if sources.restore_file(path, stream, created):
+                return {"state": "restored", "created_folders": created}
+            return {"state": "existing", "error": "A file already exists at the original path.",
+                    "created_folders": created}
+    except OSError:
+        raise BackupError("Temporary restore storage is unavailable.") from None
+    finally:
+        sessions.put((api_session, storage_session))
 
 
 class RestoreRun(models.Model):
@@ -104,12 +179,14 @@ class RestoreRun(models.Model):
             raise BackupError(ALREADY_ACTIVE)
         try:
             with self.env.cr.savepoint():
-                return self.create({
+                restore = self.create({
                     "backup_id": backup.id, "backup_name": backup.name, "requester_id": requester, "reason": reason.strip(),
                     "bucket": backup.config["bucket"], "identity": backup.identity,
                     "source_binding": backup.config["source_binding"], "mode": mode,
                     "source_path": review["source_path"], "selection_item_id": item_id, "total": review["total"],
                 })
+                self.env.ref("bucketpilot.cron_bucketpilot_restore").sudo()._trigger()
+                return restore
         except UniqueViolation as issue:
             if issue.diag.constraint_name != "bucketpilot_one_active_restore":
                 raise
@@ -122,7 +199,7 @@ class RestoreRun(models.Model):
         if rows:
             self.env["bucketpilot.restore.item"].create([{
                 "restore_id": self.id, "source_path": row.path, "object_key": self.backup_id._object_key(row),
-                "size": row.size, "content_sha256": row.content_sha256,
+                "size": row.size, "content_sha256": row.content_sha256, "archive_offset": row.offset,
             } for row in rows])
             self.cursor_item_id = rows[-1].id
         if len(rows) < 200:
@@ -160,13 +237,13 @@ class RestoreRun(models.Model):
                 "label": dict(RESTORE_STATES)[self.state], "active": self.state in RESTORE_ACTIVE,
                 "last_path": self.last_path or "", "error": self.error or ""}
 
-    def _bound_client(self):
-        client = BucketPilotAPI(Credential(self.env.cr.dbname).read())
+    def _bound_client(self, api_session):
+        client = BucketPilotAPI(Credential(self.env.cr.dbname).read(), api_session=api_session)
         if client.identity(client.bucket(self.bucket["id"])) != self.identity:
             raise BackupError("The current connection does not match the original backup bucket.")
         return client
 
-    def _step(self, clients):
+    def _step(self, clients, archives, transfers, sessions, api_session, deadline):
         now = fields.Datetime.now()
         try:
             sources = Sources(self.env.cr.dbname)
@@ -179,8 +256,9 @@ class RestoreRun(models.Model):
                 return
             items = self.env["bucketpilot.restore.item"]
             pending = [("restore_id", "=", self.id), ("state", "=", "pending")]
-            item = items.search(pending + ["|", ("next_retry", "=", False), ("next_retry", "<=", now)], order="id", limit=1)
-            if not item:
+            batch = items.search(pending + ["|", ("next_retry", "=", False), ("next_retry", "<=", now)],
+                                 order="id", limit=RESTORE_BATCH_SIZE)
+            if not batch:
                 waiting = items.search(pending, order="next_retry", limit=1)
                 if waiting:
                     self.next_retry = waiting.next_retry
@@ -189,15 +267,74 @@ class RestoreRun(models.Model):
                     self.write({"state": "completed_with_issues" if summary["missing"] or summary["failed"] else "completed",
                                 "finished": now, "next_retry": False})
                 return
-            if self.id not in clients:
-                clients[self.id] = self._bound_client()
-            self.write({"last_path": item.source_path, "next_retry": False, "error": False})
-            item._restore(sources, clients[self.id], self.bucket, now)
+            self.write({"last_path": batch[0].source_path, "next_retry": False, "error": False})
+            remote = self._check_local_files(sources, batch)
+            if remote:
+                if self.id not in clients:
+                    clients[self.id] = self._bound_client(api_session)
+                self._restore_batch(sources, clients[self.id].key, remote, archives.setdefault(self.id, {}),
+                                    transfers, sessions, deadline)
+        except RateLimited as issue:
+            self.write({"error": "BucketPilot rate limit reached. Restore will resume automatically.",
+                        "next_retry": fields.Datetime.now() + timedelta(seconds=max(60, issue.delay))})
         except BackupError as issue:
             if issue.code == "temporary":
                 self.write({"error": str(issue), "next_retry": now + timedelta(seconds=max(60, issue.delay))})
             else:
                 self.write({"state": "failed", "error": str(issue), "finished": now, "next_retry": False})
+
+    def _check_local_files(self, sources, batch):
+        remote = []
+        for item in batch:
+            try:
+                parts = path_parts(item.source_path)
+                if len(parts) > 2 and parts[1] == "checklist":
+                    result = {"state": "skipped", "error": "Odoo regenerates its filestore cleanup markers."}
+                elif sources.restore_exists(item.source_path):
+                    result = {"state": "existing", "error": "A file already exists at the original path."}
+                else:
+                    remote.append(item)
+                    continue
+            except BackupError as issue:
+                item._checkpoint_failure(issue, item.created_folders)
+            else:
+                item.write({**result, "attempts": item.attempts + 1, "next_retry": False})
+        return remote
+
+    def _restore_batch(self, sources, key, remote, archives, transfers, sessions, deadline):
+        # Members of older ZIP backups share one version-pinned signed URL.
+        remote = remote[:1] if remote[0].archive_offset else [item for item in remote if not item.archive_offset]
+        remaining = iter(remote)
+        jobs = {}
+
+        def submit(item):
+            data = {field: item[field] for field in ("source_path", "object_key", "size", "content_sha256", "archive_offset")}
+            data["created_folders"] = list(item.created_folders or [])
+            publish = partial(publish_progress, self.env.registry, self.id, item.id) if item == remote[0] else None
+            job = transfers.submit(restore_file, sources, key, self.bucket, data, sessions, archives, publish)
+            jobs[job] = (item, data["created_folders"])
+
+        for item in islice(remaining, RESTORE_WORKERS):
+            submit(item)
+        pause = None
+        while jobs:
+            completed, _ = wait(jobs, return_when=FIRST_COMPLETED)
+            for job in completed:
+                item, created = jobs.pop(job)
+                try:
+                    result = job.result()
+                except RateLimited as issue:
+                    if not pause or issue.delay > pause.delay:
+                        pause = issue
+                except BackupError as issue:
+                    item._checkpoint_failure(issue, created)
+                else:
+                    item.write({"attempts": item.attempts + 1, "next_retry": False, "error": False, **result})
+            if not pause and time.monotonic() < deadline:
+                for item in islice(remaining, len(completed)):
+                    submit(item)
+        if pause:
+            raise pause
 
     def _retry(self):
         self.ensure_one()
@@ -215,6 +352,7 @@ class RestoreRun(models.Model):
                 self.write({"state": "running" if self.seeded else "queued", "error": False,
                             "finished": False, "next_retry": False})
                 items.write({"state": "pending", "error": False, "attempts": 0, "next_retry": False})
+                self.env.ref("bucketpilot.cron_bucketpilot_restore").sudo()._trigger()
         except UniqueViolation as issue:
             if issue.diag.constraint_name != "bucketpilot_one_active_restore":
                 raise
@@ -222,8 +360,19 @@ class RestoreRun(models.Model):
 
     @api.model
     def _cron_process(self):
+        with ExitStack() as resources:
+            api_session = resources.enter_context(http_session())
+            sessions = LifoQueue(maxsize=RESTORE_WORKERS)
+            for _ in range(RESTORE_WORKERS):
+                sessions.put((resources.enter_context(http_session()), resources.enter_context(http_session())))
+            transfers = resources.enter_context(ThreadPoolExecutor(max_workers=RESTORE_WORKERS))
+            self._process_batches(transfers, sessions, api_session)
+
+    def _process_batches(self, transfers, sessions, api_session):
         deadline = time.monotonic() + 12
         clients = {}
+        archives = {}
+        processed = 0
         while time.monotonic() < deadline:
             with self.env.registry.cursor() as cr:
                 env = api.Environment(cr, self.env.uid, self.env.context)
@@ -239,8 +388,17 @@ class RestoreRun(models.Model):
                 row = cr.fetchone()
                 if not row:
                     return
-                env[self._name].browse(row[0])._step(clients)
+                env[self._name].browse(row[0])._step(clients, archives, transfers, sessions, api_session, deadline)
+                processed += 1
                 cr.commit()
+        with self.env.registry.cursor() as cr:
+            model = api.Environment(cr, self.env.uid, self.env.context)[self._name]
+            remaining = model.search_count([("state", "in", RESTORE_ACTIVE), "|", ("next_retry", "=", False),
+                                            ("next_retry", "<=", fields.Datetime.now())])
+        cron = self.env["ir.cron"]
+        cron._notify_progress(done=processed, remaining=remaining)
+        if remaining and self.env.context.get("cron_id"):
+            self.env.cr.postcommit.add(cron._notifydb)
 
 
 class RestoreItem(models.Model):
@@ -253,80 +411,20 @@ class RestoreItem(models.Model):
     object_key = fields.Char(required=True)
     size = fields.Integer()
     content_sha256 = fields.Char()
+    archive_offset = fields.Integer()
     state = fields.Selection(ITEM_STATES, default="pending", required=True, index=True)
     attempts = fields.Integer()
     next_retry = fields.Datetime()
     error = fields.Char()
     created_folders = fields.Json()
 
-    def _publish_progress(self, phase, received=0):
-        # A separate row and transaction let the browser see progress before the worker commits the file.
-        with self.env.registry.cursor() as cr:
-            cr.execute(SQL("""
-                INSERT INTO bucketpilot_restore_transfer (restore_key, item_key, phase, received, updated)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (restore_key) DO UPDATE SET
-                    item_key = EXCLUDED.item_key, phase = EXCLUDED.phase,
-                    received = EXCLUDED.received, updated = EXCLUDED.updated
-            """, self.restore_id.id, self.id, phase, received, fields.Datetime.now()))
-            cr.commit()
-
-    def _verify_download(self, stream):
-        if self.content_sha256:
-            algorithm, expected = "sha256", self.content_sha256
-        else:
-            parts = self.source_path.split("/")
-            if len(parts) != 3 or not re.fullmatch(r"[a-f0-9]{40}", parts[-1]) or parts[1] != parts[-1][:2]:
-                return
-            algorithm, expected = "sha1", parts[-1]
-        if stream_digest(stream, algorithm) != expected:
-            raise BackupError("The file contents do not match the recorded backup.", "checksum")
-
-    def _restore(self, sources, client, bucket, now):
-        created = list(self.created_folders or [])
+    def _checkpoint_failure(self, issue, created):
         attempts = self.attempts + 1
-        values = {"attempts": attempts, "next_retry": False, "error": False}
-        self._publish_progress("checking")
-        last_update = time.monotonic()
-
-        def downloaded(received):
-            nonlocal last_update
-            now = time.monotonic()
-            if now - last_update >= .5:
-                last_update = now
-                self._publish_progress("downloading", received)
-
-        try:
-            parts = path_parts(self.source_path)
-            if len(parts) > 2 and parts[1] == "checklist":
-                values.update(state="skipped", error="Odoo regenerates its filestore cleanup markers.")
-            else:
-                meta = client.metadata(bucket["id"], self.object_key)
-                if sources.restore_exists(self.source_path):
-                    values.update(state="existing", error="A file already exists at the original path.")
-                else:
-                    if not 0 <= self.size <= MAX_FILE:
-                        raise BackupError("The recorded file size is outside the supported restore limit.")
-                    with tempfile.TemporaryFile(dir=sources.root.parent) as stream:
-                        self._publish_progress("downloading")
-                        client.download(bucket["id"], self.object_key, bucket["provider"], stream, self.size,
-                                        version=meta.get("versionId"), progress=downloaded)
-                        self._publish_progress("verifying", self.size)
-                        self._verify_download(stream)
-                        self._publish_progress("saving", self.size)
-                        if sources.restore_file(self.source_path, stream, created):
-                            values["state"] = "restored"
-                        else:
-                            values.update(state="existing", error="A file already exists at the original path.")
-        except OSError:
-            values.update(state="failed", error="Temporary restore storage is unavailable.")
-        except BackupError as issue:
-            if issue.code == "temporary" and attempts < 5:
-                values.update(state="pending", error=str(issue),
-                              next_retry=now + timedelta(seconds=max(issue.delay, 30 * 2**attempts)))
-            else:
-                values.update(state="missing" if issue.code == "missing" else "failed", error=str(issue))
-        self.write({**values, "created_folders": created})
+        retry = issue.code == "temporary" and attempts < 5
+        state = "pending" if retry else "missing" if issue.code == "missing" else "failed"
+        scheduled = fields.Datetime.now() + timedelta(seconds=max(issue.delay, 30 * 2**attempts)) if retry else False
+        self.write({"attempts": attempts, "state": state, "error": str(issue), "next_retry": scheduled,
+                    "created_folders": created or []})
 
 
 class RestoreTransfer(models.Model):
