@@ -72,7 +72,7 @@ class Builder:
             self.env.cr.execute("SELECT pg_advisory_xact_lock_shared(hashtext('bucketpilot.connection'))")
 
     def generation(self):
-        return int(self.params.get_param("bucketpilot.generation", "0"))
+        return self.params.get_int("bucketpilot.generation")
 
     def _meta(self, data, key):
         return {"workspace": safe_label(data["workspace"].get("name"), key),
@@ -89,13 +89,13 @@ class Builder:
         if key:
             client = BucketPilotAPI(key)
             meta = self._meta(client.me(), key)
-            self.params.set_param("bucketpilot.context", json.dumps({"status": "connected", **meta}))
+            self.params.set_str("bucketpilot.context", json.dumps({"status": "connected", **meta}))
         else:
-            self.params.set_param("bucketpilot.context", False)
+            self.params.set_str("bucketpilot.context", None)
         if previous != key:
             self.store.replace(key)
-            self.params.set_param("bucketpilot.generation", self.generation() + 1)
-            self.params.set_param("bucketpilot.snapshot", False)
+            self.params.set_int("bucketpilot.generation", self.generation() + 1)
+            self.params.set_str("bucketpilot.snapshot", None)
 
     def connection(self):
         try:
@@ -106,7 +106,7 @@ class Builder:
         if not key:
             result = {"status": "disconnected", "message": "Connect an API key to view your workspace and buckets."}
         else:
-            stored = json.loads(self.params.get_param("bucketpilot.context", "{}"))
+            stored = json.loads(self.params.get_str("bucketpilot.context", "{}"))
             result = {"status": "configured", **stored}
             result["masked"] = key[:5] + "•" * 16 + key[-4:] if len(key) > 9 else "•" * 12
         result["label"] = STATUSES.get(result["status"], "Needs attention")
@@ -118,7 +118,7 @@ class Builder:
         if context["status"] == "disconnected" or context.get("storage_unavailable"):
             return {**context, "buckets": []}
         now = time.time()
-        cache = json.loads(self.params.get_param("bucketpilot.snapshot", "{}"))
+        cache = json.loads(self.params.get_str("bucketpilot.snapshot", "{}"))
         key = self.store.read()
         signature = fingerprint(key)
         if cache.get("signature") == signature:
@@ -141,8 +141,8 @@ class Builder:
             delay = max(15, issue.delay)
         context = dict(details, status=status, message=message)
         cache = dict(context, buckets=rows, signature=fingerprint(client.key), updated=int(now), delay=delay)
-        self.params.set_param("bucketpilot.context", json.dumps(context))
-        self.params.set_param("bucketpilot.snapshot", json.dumps(cache))
+        self.params.set_str("bucketpilot.context", json.dumps(context))
+        self.params.set_str("bucketpilot.snapshot", json.dumps(cache))
         return cache
 
     def _record(self, model, value, domain=()):

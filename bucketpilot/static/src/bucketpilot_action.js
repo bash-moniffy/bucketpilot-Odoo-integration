@@ -1,4 +1,4 @@
-import { Component, useExternalListener, useRef, xml } from "@odoo/owl";
+import { Component, signal, useListener, xml } from "@odoo/owl";
 import { router } from "@web/core/browser/router";
 import { registry } from "@web/core/registry";
 
@@ -20,19 +20,18 @@ function pagePath(value) {
 }
 
 class BucketPilotAction extends Component {
-    static props = ["*"];
     static template = xml`
         <div class="o_bucketpilot_action d-flex flex-column flex-grow-1 overflow-hidden">
             <iframe class="w-100 h-100 flex-grow-1 border-0" title="BucketPilot"
-                    referrerpolicy="same-origin" t-att-src="source" t-ref="page" t-on-load="onLoad"/>
+                    referrerpolicy="same-origin" t-att-src="this.source" t-ref="this.frame" t-on-load="this.onLoad"/>
         </div>
     `;
 
     setup() {
         this.source = pagePath(router.current.bp_page) || HOME;
-        this.frame = useRef("page");
-        useExternalListener(window, "message", (event) => {
-            const frame = this.frame.el;
+        this.frame = signal.ref();
+        useListener(window, "message", (event) => {
+            const frame = this.frame();
             if (frame && event.source === frame.contentWindow && event.origin === window.location.origin
                 && event.data === "bucketpilot:address-change") {
                 this.updateLocation(frame);

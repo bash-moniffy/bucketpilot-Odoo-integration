@@ -107,7 +107,7 @@ class BucketPilot(http.Controller):
                                    "schedules": "/bucketpilot/schedules", "history": "/bucketpilot/history",
                                    "detail": f"/bucketpilot/history/{EMPTY_ID}"},
             "bucketpilotDisplay": {"tones": TONES},
-            "bucketpilotConnection": {"generation": builder.generation(), "site": builder.params.get_param("database.uuid")},
+            "bucketpilotConnection": {"generation": builder.generation(), "site": builder.params.get_str("database.uuid", False)},
             **values.pop("settings", {}),
         }
         connection = self._safe_context(builder, admin)

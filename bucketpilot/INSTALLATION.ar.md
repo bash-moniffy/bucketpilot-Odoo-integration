@@ -1,10 +1,10 @@
-# تثبيت BucketPilot على Odoo 19
+# تثبيت BucketPilot على Odoo 20
 
 **العربية** · [English](INSTALLATION.en.md)
 
 ## قبل التثبيت
 
-- استخدم خادم Odoo 19 يدعم تطبيقات Python المخصصة، مثل Community أو Enterprise المستضاف على خادمك.
+- استخدم خادم Odoo 20 يدعم تطبيقات Python المخصصة، مثل Community أو Enterprise المستضاف على خادمك.
 - جهّز مساحة عمل على BucketPilot، وBucket متصل، ومفتاح API. لإنشاء النسخ، استخدم مفتاحًا بصلاحية القراءة والكتابة.
 - يحتاج خادم Odoo إلى حزمتي Python ‏`Jinja2` و`requests`.
 

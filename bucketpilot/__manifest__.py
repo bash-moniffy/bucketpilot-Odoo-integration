@@ -10,7 +10,7 @@
         "to the configured storage destination."
     ),
     "images": ["static/description/overview.png", "static/description/restore-details.png"],
-    "version": "19.0.2.3.2",
+    "version": "20.0.2.3.2",
     "category": "Administration",
     "license": "Other OSI approved licence",
     "depends": ["web", "mail"],

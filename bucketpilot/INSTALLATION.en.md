@@ -1,10 +1,10 @@
-# Install BucketPilot on Odoo 19
+# Install BucketPilot on Odoo 20
 
 **English** · [العربية](INSTALLATION.ar.md)
 
 ## Before you install
 
-- Use an Odoo 19 server that supports custom Python apps, such as self-hosted Community or Enterprise.
+- Use an Odoo 20 server that supports custom Python apps, such as self-hosted Community or Enterprise.
 - Have a BucketPilot workspace, a connected bucket and an API key. Use a read/write key to create backups.
 - The Odoo server needs the Python packages `Jinja2` and `requests`.
 

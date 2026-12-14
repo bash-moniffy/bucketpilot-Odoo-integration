@@ -1,5 +1,9 @@
 # Changelog
 
+## 20.0.2.3.2
+
+- Add support for Odoo 20 with the same backup and restore workflows and interface as the Odoo 19 release.
+
 ## 19.0.2.3.2
 
 - Add support for Odoo 19 with the same backup and restore workflows and interface as the Odoo 18 release.

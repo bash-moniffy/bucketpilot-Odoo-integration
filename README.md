@@ -1,8 +1,8 @@
-# BucketPilot for Odoo 19
+# BucketPilot for Odoo 20
 
 BucketPilot lets you back up files from the Odoo filestore to a BucketPilot storage bucket from inside Odoo. Connect your workspace, choose the source files and destination, and run the backup immediately or on a schedule. Follow execution progress and file-level results in Odoo.
 
-Odoo **19.0** · Add-on version **19.0.2.3.2**
+Odoo **20.0** · Add-on version **20.0.2.3.2**
 
 ## What it does
 
@@ -17,7 +17,7 @@ The default backup covers attachments Odoo stores on disk. Database records and 
 
 ## Requirements
 
-- A self-hosted Odoo 19 installation that accepts custom Python add-ons.
+- A self-hosted Odoo 20 installation that accepts custom Python add-ons.
 - The Python packages `Jinja2` and `requests`. The Odoo service does not need Git to run backups.
 - A BucketPilot workspace with a connected bucket and API access. A read-only key can browse buckets; use a read/write key for backups.
 - Read access to the Odoo filestore or an approved custom source, writable persistent Odoo data storage, and outbound HTTPS to BucketPilot and your storage provider.
