@@ -397,7 +397,7 @@ class Sources:
             database if not self.custom and os.environ.get("BUCKETPILOT_FILESTORE_ADMIN_DB") != database else None
         )
         secret = Path(os.environ.get("BUCKETPILOT_SECRET_DIRECTORY") or data / "bucketpilot-secrets").resolve()
-        self.protected = [secret, Path(config.rcfile).resolve()]
+        self.protected = [secret, Path(config["config"]).resolve()]
         if self.custom:
             self.protected.append(data)
         if self.custom:

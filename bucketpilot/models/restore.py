@@ -124,7 +124,7 @@ class RestoreRun(models.Model):
     next_retry = fields.Datetime(index=True)
     error = fields.Char()
     last_path = fields.Char()
-    _sql_constraints = [("public_id", "unique(public_id)", "The restore identifier already exists.")]
+    _public_id = models.Constraint("unique(public_id)", "The restore identifier already exists.")
 
     def init(self):
         self.env.cr.execute(SQL("""
@@ -437,4 +437,4 @@ class RestoreTransfer(models.Model):
     phase = fields.Char(required=True)
     received = fields.Integer()
     updated = fields.Datetime(required=True)
-    _sql_constraints = [("restore_key", "unique(restore_key)", "A restore has one live transfer.")]
+    _restore_key = models.Constraint("unique(restore_key)", "A restore has one live transfer.")

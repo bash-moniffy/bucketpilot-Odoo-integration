@@ -110,7 +110,7 @@ class BackupDraft(models.Model):
     revision = fields.Integer(default=1)
     generation = fields.Integer()
     config = fields.Json(required=True)
-    _sql_constraints = [("owner_scope", "unique(owner_id, scope)", "A draft already exists.")]
+    _owner_scope = models.Constraint("unique(owner_id, scope)", "A draft already exists.")
 
 
 class BackupCommand(models.Model):
@@ -121,7 +121,7 @@ class BackupCommand(models.Model):
     request_id = fields.Char(required=True)
     generation = fields.Integer()
     result = fields.Json(required=True)
-    _sql_constraints = [("owner_request", "unique(owner_id, request_id)", "This request already exists.")]
+    _owner_request = models.Constraint("unique(owner_id, request_id)", "This request already exists.")
 
 
 class BackupPlan(models.Model):
@@ -139,7 +139,7 @@ class BackupPlan(models.Model):
     paused = fields.Boolean()
     deleted = fields.Boolean(index=True)
     hold = fields.Char()
-    _sql_constraints = [("public_id", "unique(public_id)", "The plan identifier already exists.")]
+    _public_id = models.Constraint("unique(public_id)", "The plan identifier already exists.")
 
     def _reserve(self, execution_type, snapshot=None):
         self.ensure_one()
@@ -185,7 +185,7 @@ class BackupRun(models.Model):
     archived = fields.Boolean(index=True)
     scan_errors = fields.Integer()
     notification_sent = fields.Boolean()
-    _sql_constraints = [("public_id", "unique(public_id)", "The execution identifier already exists.")]
+    _public_id = models.Constraint("unique(public_id)", "The execution identifier already exists.")
 
     def _summary(self):
         self.ensure_one()
@@ -600,4 +600,4 @@ class BackupItem(models.Model):
     attempts = fields.Integer()
     error = fields.Char()
     next_retry = fields.Datetime()
-    _sql_constraints = [("run_path", "unique(run_id, path)", "A file checkpoint already exists.")]
+    _run_path = models.Constraint("unique(run_id, path)", "A file checkpoint already exists.")

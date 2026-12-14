@@ -1,5 +1,9 @@
 # Changelog
 
+## 19.0.2.3.2
+
+- Add support for Odoo 19 with the same backup and restore workflows and interface as the Odoo 18 release.
+
 ## 18.0.2.3.2
 
 - Use the dedicated BucketPilot API host. Keep conditional object uploads and per-file confirmation across supported storage providers.
