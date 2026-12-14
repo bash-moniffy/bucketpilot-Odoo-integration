@@ -45,6 +45,10 @@ An Odoo Settings administrator can restore confirmed filestore files to the orig
 
 [English installation guide](INSTALLATION.en.md) · [دليل التثبيت بالعربية](INSTALLATION.ar.md)
 
+## About BucketPilot
+
+[BucketPilot](https://bucketpilot.io) is one workspace for Amazon S3, Cloudflare R2, Google Cloud Storage and your own servers: search across millions of objects, scheduled backups and migrations, and storage cost savings. This add-on connects Odoo to it. See the [Odoo backup guide](https://bucketpilot.io/docs) and [pricing](https://bucketpilot.io/pricing).
+
 ## License
 
 [GNU General Public License](LICENSE.txt)
