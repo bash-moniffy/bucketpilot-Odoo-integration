@@ -27,7 +27,7 @@ The default backup covers attachments Odoo stores on disk. Database records and 
 The module source is at the repository root. For an installation from Git, make the checkout directory `bucketpilot` so Odoo discovers the expected technical module name:
 
 ```sh
-git clone git@github.com:bash-moniffy/bucketpilot-Odoo-integration.git /path/to/custom-addons/bucketpilot
+git clone https://github.com/bash-moniffy/bucketpilot-Odoo-integration.git /path/to/custom-addons/bucketpilot
 ```
 
 Use the parent `/path/to/custom-addons` in Odoo's `addons_path`.
